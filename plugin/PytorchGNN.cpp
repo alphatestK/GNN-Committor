@@ -133,7 +133,7 @@ OPES_METAD ...
 ... OPES_METAD
 \endplumedfile
 
-The following example instructs plumed to do the same calculation as the above example, but will sample Kolmogolov transition state ensemble.
+The following example instructs plumed to do the same calculation as the above example, but will sample Kolmogorov's transition state ensemble.
 \plumedfile
 PYTORCH_GNN ...
   GROUPA=1-10
@@ -169,12 +169,16 @@ PYTORCH_GNN ...
 class PytorchGNN: public Colvar
 {
   int n_out = 0;
+  int summary_level = 3;
   bool pbc = true;
   bool serial = false;
   bool firsttime = true;
   bool invalidate_list = true;
   bool is_committor = false;
   bool k_bias = false;
+  bool kb_weighted = false;
+  bool kb_truncated = false;
+  bool bailout_fusion = false;
   double r_max = 0.0; // In PLUMED length unit
   double buffer = 0.0; // In PLUMED length unit
   double r_max_l = -1.0; // In PLUMED length unit
@@ -186,6 +190,7 @@ class PytorchGNN: public Colvar
   std::string structure_file_name;
   std::vector<int> system_node_types;
   std::vector<int> model_atomic_numbers;
+  std::vector<double> model_atomic_masses;
   std::vector<AtomNumber> atom_list_a;
   std::vector<AtomNumber> atom_list_b;
   std::vector<AtomNumber> atom_list_sub_a;
@@ -284,6 +289,12 @@ void PytorchGNN::registerKeywords(Keywords& keys)
     "The EPSILON value for calculating $V_K$. Only vaild for GNN committor models, the default value depends on the model precision"
   );
 
+  keys.add(
+    "optional",
+    "_SUMMARYLEVEL",
+    "Maximum verbosity level for the model structure printing"
+  );
+
   keys.addFlag(
     "CUDA",
     false,
@@ -303,9 +314,27 @@ void PytorchGNN::registerKeywords(Keywords& keys)
   );
 
   keys.addFlag(
+    "_BAILOUTFUSION",
+    false,
+    "Use a faster LibTorch fusion strategy (experimental)"
+  );
+
+  keys.addFlag(
     "KBIAS",
     false,
-    "Calculate Kolmogolov bias potential $V_K$. Only vaild for GNN committor models"
+    "Calculate Kolmogorov's bias potential $V_K$. Only vaild for GNN committor models"
+  );
+
+  keys.addFlag(
+    "KBWEIGHTED",
+    false,
+    "Calculate mass-weighted (exact) $V_K$. Only vaild for GNN committor models"
+  );
+
+  keys.addFlag(
+    "KBTRUNCATED",
+    false,
+    "Calculate truncated (twisted) $V_K$. Only vaild for GNN committor models"
   );
 
   keys.addOutputComponent(
@@ -317,7 +346,7 @@ void PytorchGNN::registerKeywords(Keywords& keys)
   keys.addOutputComponent(
     "kbias",
     "KBIAS",
-    "Kang's bias potential $V_K$"
+    "Kolmogorov bias potential $V_K$"
   );
 }
 
@@ -355,6 +384,8 @@ PytorchGNN::PytorchGNN(const ActionOptions& ao):
   parse("KBLAMBDA", kb_lambda);
   parse("KBEPSILON", kb_epsilon);
 
+  parse("_SUMMARYLEVEL", summary_level);
+
   bool use_cuda = false;
   bool required_cuda = false;
   parseFlag("CUDA", required_cuda);
@@ -377,6 +408,10 @@ PytorchGNN::PytorchGNN(const ActionOptions& ao):
   pbc = !nopbc;
 
   parseFlag("KBIAS", k_bias);
+  parseFlag("KBWEIGHTED", kb_weighted);
+  parseFlag("KBTRUNCATED", kb_truncated);
+
+  parseFlag("_BAILOUTFUSION", bailout_fusion);
 
   checkRead();
 
@@ -442,7 +477,7 @@ PytorchGNN::PytorchGNN(const ActionOptions& ao):
 
   // summary
   int model_parameters = get_number_of_parameters();
-  std::string model_architecture = model_summary("CV", model, 3, 0);
+  std::string model_architecture = model_summary("CV", model, summary_level, 0);
 
   // get CV length
   if (!model.hasattr("n_out") && !model.hasattr("n_cvs"))
@@ -513,7 +548,7 @@ PytorchGNN::PytorchGNN(const ActionOptions& ao):
     is_committor = model.attr("is_committor").toTensor().item<int>() != 0;
   if (!is_committor && k_bias)
     plumed_merror(
-      "Can not calculate Kang's bias potential for a non-committor model!"
+      "Can not calculate Kolmogorov's bias potential for a non-committor model!"
     );
   if (is_committor) {
     if (n_out != 2)
@@ -527,29 +562,50 @@ PytorchGNN::PytorchGNN(const ActionOptions& ao):
       plumed_merror(
         "Can not load the sigmoid_p value from the model!"
       );
+    if (k_bias && kb_weighted) {
+      auto atomic_masses = model.attr("atomic_masses").toTensor();
+      for (int64_t i = 0; i < atomic_masses.size(0); i++)
+        model_atomic_masses.push_back(atomic_masses[i].item<double>());
+      if (model_atomic_masses.size() != model_atomic_numbers.size())
+        plumed_merror(
+          "Mismatch between model attributes: 'atomic_numbers' and 'atomic_masses'!"
+        );
+    }
   }
 
   // training time
   if (model.hasattr("training_time")) {
     auto ts = model.attr("training_time").toTensor();
-    model_training_time = (
-      "UTC+"
-      + std::to_string(ts[0].item<int64_t>())
-      + " "
-      + std::to_string(ts[1].item<int64_t>())
-      + "-"
-      + std::to_string(ts[2].item<int64_t>())
-      + "-"
-      + std::to_string(ts[3].item<int64_t>())
-      + " "
-      + std::to_string(ts[4].item<int64_t>())
-      + ":"
-      + std::to_string(ts[5].item<int64_t>())
-      + ":"
-      + std::to_string(ts[6].item<int64_t>())
-    );
+    std::stringstream ss_time;
+    ss_time
+      << "UTC"
+      << (ts[0].item<int64_t>() >= 0 ? "+" : "")
+      << std::to_string(ts[0].item<int64_t>())
+      << " "
+      << std::to_string(ts[1].item<int64_t>())
+      << "-"
+      << std::setw(2) << std::setfill('0') << std::to_string(ts[2].item<int64_t>())
+      << "-"
+      << std::setw(2) << std::setfill('0') << std::to_string(ts[3].item<int64_t>())
+      << " "
+      << std::setw(2) << std::setfill('0') << std::to_string(ts[4].item<int64_t>())
+      << ":"
+      << std::setw(2) << std::setfill('0') << std::to_string(ts[5].item<int64_t>())
+      << ":"
+      << std::setw(2) << std::setfill('0') << std::to_string(ts[6].item<int64_t>());
+    model_training_time = ss_time.str();
   } else {
     model_training_time = "unknown";
+  }
+
+  // idk ... stolen from:
+  // https://stackoverflow.com/questions/77102532/libtorch-performance-issue-when-using-multiple-gpus-in-multiple-threads
+  if (bailout_fusion) {
+    torch::jit::FusionStrategy bailout = {
+      {torch::jit::FusionBehavior::STATIC,  0},
+      {torch::jit::FusionBehavior::DYNAMIC, 0},
+    };
+    torch::jit::setFusionStrategy(bailout);
   }
 
   // optimize model
@@ -572,7 +628,7 @@ PytorchGNN::PytorchGNN(const ActionOptions& ao):
 #endif
 
   // optimize model for inference
-#if (TORCH_VERSION_MAJOR == 2 || TORCH_VERSION_MAJOR == 1 && TORCH_VERSION_MINOR >= 10)
+#ifndef DO_TORCH_FREEZE_HACK
   model = torch::jit::optimize_for_inference(model);
 #endif
 
@@ -726,12 +782,24 @@ PytorchGNN::PytorchGNN(const ActionOptions& ao):
   else
     log.printf("no\n");
   if (is_committor) {
-    log.printf("  If sample Kang's (or Kolmogolov's) ensemble: ");
+    log.printf("  If sample Kolmogorov's ensemble: ");
     if (k_bias)
       log.printf("yes\n");
     else
       log.printf("no\n");
     if (k_bias) {
+      log.printf("  If calculate truncated V_K: ");
+        if (kb_truncated)
+          log.printf("yes\n");
+        else
+          log.printf("no\n");
+      log.printf("  If calculate mass-weighted V_K: ");
+      if (kb_weighted) {
+        log.printf("yes\n");
+        log << "  Model atomic masses: " << model_atomic_masses << "\n";
+      } else {
+        log.printf("no\n");
+      }
       log.printf("  LAMBDA    value for calculating V_K: %f\n", kb_lambda);
       log.printf("  EPSILON   value for calculating V_K: %e\n", kb_epsilon);
       log.printf("  SIGMOID_P value for calculating V_K: %e\n", kb_sigmoid_p);
@@ -757,6 +825,8 @@ PytorchGNN::PytorchGNN(const ActionOptions& ao):
   log << "  Model architecture: \n";
   log << model_architecture;
   log << "  Bibliography: ";
+  if (is_committor || r_max_l > 0 || atom_list_b.size() > 0)
+    log << plumed.cite("Kang et al., J. Chem. Theory Comput. 22, 4, 1613–1620 (2026)");
   log << plumed.cite("Zhang et al., J. Chem. Theory Comput. 20, 24, 10787–10797 (2024)");
   log << plumed.cite("Bonati, Trizio, Rizzi and Parrinello, J. Chem. Phys. 159, 014801 (2023)");
   log << plumed.cite("Bonati, Rizzi and Parrinello, J. Phys. Chem. Lett. 11, 2998-3004 (2020)");
@@ -825,39 +895,57 @@ void PytorchGNN::calculate()
   // get the positions
   // TODO: now, the positions used by the model file is in unit of Angstrom.
   // We should warn the users about this default
-  auto positions = torch::empty({n_atoms, 3}, torch_float_dtype);
+  std::vector<float> positions_vector(n_atoms * 3);
   #pragma omp parallel for num_threads(n_threads)
   for (int i = 0; i < n_atoms; i++) {
     int index = atom_list_active[i];
-    positions[i][0] = x_local[index][0] * to_ang;
-    positions[i][1] = x_local[index][1] * to_ang;
-    positions[i][2] = x_local[index][2] * to_ang;
+    positions_vector[i * 3 + 0] = x_local[index][0] * to_ang;
+    positions_vector[i * 3 + 1] = x_local[index][1] * to_ang;
+    positions_vector[i * 3 + 2] = x_local[index][2] * to_ang;
   }
-  positions = positions.to(device);
+  torch::Tensor positions = torch::from_blob(
+    positions_vector.data(),
+    n_atoms * 3,
+    torch::TensorOptions().dtype(torch::kFloat32)
+  );
+  positions = positions.to(device).to(torch_float_dtype);
+  positions = positions.reshape({n_atoms, 3});
 
   // cell
   // TODO: now, the box data used by the model file is in unit of Angstrom.
   // We should warn the users about this default
   PLMD::Tensor box = getBox();
-  auto cell = torch::zeros({3, 3}, torch_float_dtype);
+  std::vector<float> cell_vector(9);
   for (int i = 0; i < 3; i++) {
     for (int j = 0; j < 3; j++)
-      cell[i][j] = box[i][j] * to_ang;
+      cell_vector[i * 3 + j] = box[i][j] * to_ang;
   }
-  cell = cell.to(device);
+  torch::Tensor cell = torch::from_blob(
+    cell_vector.data(),
+    9,
+    torch::TensorOptions().dtype(torch::kFloat32)
+  );
+  cell = cell.to(device).to(torch_float_dtype);
+  cell = cell.reshape({3, 3});
 
   // build node attributes
   // TODO: now, the node attributes are in MACE's format.
   // We should try to give more options, or warn the users about this default
   int n_node_feats = (int)model_atomic_numbers.size();
-  auto node_attrs = torch::zeros({n_atoms, n_node_feats}, torch_float_dtype);
+  std::vector<float> node_attrs_vector(n_node_feats * n_atoms);
   #pragma omp parallel for num_threads(n_threads)
   for (int i = 0; i < n_atoms; i++) {
     int index = atom_list_active[i];
     int node_type = system_node_types[getAbsoluteIndex(index).index()];
-    node_attrs[i][node_type] = 1.0;
+    node_attrs_vector[i * n_node_feats + node_type] = 1.0;
   }
-  node_attrs = node_attrs.to(device);
+  torch::Tensor node_attrs = torch::from_blob(
+    node_attrs_vector.data(),
+    n_node_feats * n_atoms,
+    torch::TensorOptions().dtype(torch::kFloat32)
+  );
+  node_attrs = node_attrs.to(device).to(torch_float_dtype);
+  node_attrs = node_attrs.reshape({n_atoms, n_node_feats});
 
   // build edges
   int n_edges = 0;
@@ -1054,6 +1142,9 @@ void PytorchGNN::calculate()
   ptr = ptr.to(device);
   weight = weight.to(device);
 
+  // require gradients of positions
+  positions.requires_grad_(true);
+
   // pack the input, call the model
   // TODO: some of these things are required by MACE. We should disable
   // some of them when not using MACE, maybe by distinguishing the MACE model.
@@ -1070,11 +1161,14 @@ void PytorchGNN::calculate()
 
   // Optional fields.
   if (atom_list_b.size() > 0) {
-    auto system_masks = torch::zeros(
-      {n_atoms, 1}, torch::dtype(torch::kBool)
-    );
-    for (size_t i = 0; i < atom_list_a.size(); i++)
-      system_masks[i] = true;
+    auto system_masks = torch::vstack({
+      torch::ones(
+        {(int64_t)atom_list_a.size(), 1}, torch::dtype(torch::kBool)
+      ),
+      torch::zeros(
+        {n_atoms - (int64_t)atom_list_a.size(), 1}, torch::dtype(torch::kBool)
+      ),
+    });
     system_masks = system_masks.to(device);
     input.insert("system_masks", system_masks);
 
@@ -1085,11 +1179,10 @@ void PytorchGNN::calculate()
   }
 
   if (atom_list_sub_a.size() > 0){
-    auto edge_masks_le = torch::ones(
-      {n_edges, 1}, torch::dtype(torch::kBool)
-    );
-    for (int i = 0; i < n_edges - n_edges_l; i++)
-      edge_masks_le[i] = false;
+    auto edge_masks_le = torch::vstack({
+      torch::zeros({n_edges - n_edges_l, 1}, torch::dtype(torch::kBool)),
+      torch::ones({n_edges_l, 1}, torch::dtype(torch::kBool)),
+    });
     edge_masks_le = edge_masks_le.to(device);
     input.insert("edge_masks_le", edge_masks_le);
   }
@@ -1158,6 +1251,7 @@ void PytorchGNN::calculate()
     }
   } else {
     auto z = output[0][0];
+    auto q = output[0][1];
     auto epsilon = torch::tensor(kb_epsilon, torch_float_dtype).to(device);
     auto sigmoid_p = torch::tensor(kb_sigmoid_p, torch_float_dtype).to(device);
     // get bias value
@@ -1168,15 +1262,42 @@ void PytorchGNN::calculate()
       true,          // retain_graph
       true           // create_graph
     )[0];
-    // square and sum over all dims
-    auto gradients_z_sum = torch::sum(torch::pow(gradients_z, 2));
+    // square
+    auto gradients_z_2 = torch::pow(gradients_z, 2);
+    // mass-weighting
+    if (kb_weighted) {
+      std::vector<float> node_masses_vector(n_atoms);
+      #pragma omp parallel for num_threads(n_threads)
+      for (int i = 0; i < n_atoms; i++) {
+        int index = atom_list_active[i];
+        int node_type = system_node_types[getAbsoluteIndex(index).index()];
+        node_masses_vector[i] = model_atomic_masses[node_type];
+      }
+      torch::Tensor node_masses = torch::from_blob(
+        node_masses_vector.data(),
+        n_atoms,
+        torch::TensorOptions().dtype(torch::kFloat32)
+      );
+      node_masses = node_masses.to(device).to(torch_float_dtype);
+      node_masses = node_masses.reshape({n_atoms, 1});
+      gradients_z_2 = gradients_z_2 / node_masses;
+    }
+    // sum over all dims
+    auto gradients_z_sum = torch::sum(gradients_z_2);
     // chain rules
-    auto k_bias_value = kb_lambda * (
-      torch::log(gradients_z_sum + epsilon)
-      - 4.0 * torch::log(1.0 + torch::exp(-sigmoid_p * z))
-      - 2.0 * sigmoid_p * z
-      - torch::log(epsilon)
-    );
+    auto k_bias_value = torch::ones(1, torch_float_dtype).to(device);
+    if (!kb_truncated)
+      k_bias_value = kb_lambda * (
+        torch::log(gradients_z_sum + epsilon)
+        - 4.0 * torch::log(1.0 + torch::exp(-sigmoid_p * z))
+        - 2.0 * sigmoid_p * z
+        - torch::log(epsilon)
+      );
+    else
+      k_bias_value = kb_lambda * (
+        torch::log(gradients_z_sum * torch::pow(q * (1 - q), 2) + epsilon)
+        - torch::log(epsilon)
+      );
 
     // set committor values
     string name_comp_z = "node-0";
