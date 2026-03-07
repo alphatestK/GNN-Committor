@@ -1,6 +1,6 @@
 # GNN Committor
 
-This repository contains all the input files and data related to the paper "Committors without Descriptors"
+This repository contains all the input files and data related to the paper "[Committors without Descriptors](https://pubs.acs.org/doi/10.1021/acs.jctc.5c01848)" ([arxiv link](https://arxiv.org/abs/2510.18018)).
 
 The following folders contains the simulation setup and models for the different systems presented in the manuscript.
 ```
